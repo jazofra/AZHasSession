@@ -1,4 +1,4 @@
-# SessionHound (working name)
+# AZSessionHound (working name)
 
 A BloodHound OpenGraph collector that produces the `AZHasSession` edge:
 `AZDevice -[AZHasSession]-> AZUser`, the Entra-world equivalent of SharpHound's
