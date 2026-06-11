@@ -134,8 +134,13 @@ func buildSlices(now time.Time, windowDays, sliceDays int) []slice {
 // Session evidence. Gate on a present EntraIdDeviceId (device identity exists in
 // Entra, so it is PRT-eligible). Exposure counters come from posture columns in
 // this same table, so the exposed tier costs no extra query or license.
+//
+// The time filter is half-open [START, END): adjacent slices share a boundary
+// instant, and KQL `between` is inclusive on both ends, so `between` would count
+// a sign-in landing exactly on a boundary in both slices and double its counters
+// after the aggregator sums them. Keep this half-open if you override the query.
 const builtinSessionQuery = `EntraIdSignInEvents
-| where Timestamp between (datetime({{START}}) .. datetime({{END}}))
+| where Timestamp >= datetime({{START}}) and Timestamp < datetime({{END}})
 | where ErrorCode == 0
 | where isnotempty(AccountObjectId) and isnotempty(EntraIdDeviceId)
 | summarize LastSeen = max(Timestamp), SignIns = count(),

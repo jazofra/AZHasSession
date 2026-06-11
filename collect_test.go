@@ -52,6 +52,34 @@ func TestAggregatorAddMergesSlices(t *testing.T) {
 	}
 }
 
+func TestAggregatorAddLatestSliceWinsAttributes(t *testing.T) {
+	a := newAggregator()
+	now := time.Now().UTC()
+	older := now.Add(-72 * time.Hour)
+
+	// Newer slice processed first, older slice second: the newer attributes
+	// (device rename + UPN change) must still win regardless of arrival order.
+	a.add([]map[string]any{row(map[string]any{
+		"EntraIdDeviceId": "dev-1", "AccountObjectId": "user-a",
+		"AccountUpn": "new@x", "DeviceName": "host-renamed", "DeviceTrustType": "ServerAd",
+		"LastSeen": now.Format(time.RFC3339), "SignIns": float64(1),
+	})})
+	a.add([]map[string]any{row(map[string]any{
+		"EntraIdDeviceId": "dev-1", "AccountObjectId": "user-a",
+		"AccountUpn": "old@x", "DeviceName": "host-old", "DeviceTrustType": "AzureAd",
+		"LastSeen": older.Format(time.RFC3339), "SignIns": float64(1),
+	})})
+
+	got := a.rows[sessKey{device: "dev-1", user: "USER-A"}]
+	if got.upn != "new@x" || got.deviceName != "host-renamed" || got.trust != "ServerAd" {
+		t.Errorf("latest sign-in attributes should win, got upn=%q name=%q trust=%q",
+			got.upn, got.deviceName, got.trust)
+	}
+	if got.signIns != 2 {
+		t.Errorf("signIns should still sum across slices, got %d", got.signIns)
+	}
+}
+
 func TestAggregatorAddSkipsIncompleteRows(t *testing.T) {
 	a := newAggregator()
 	a.add([]map[string]any{

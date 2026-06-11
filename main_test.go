@@ -6,6 +6,19 @@ import (
 	"time"
 )
 
+func TestSessionQueryWindowIsHalfOpen(t *testing.T) {
+	// Adjacent slices share a boundary instant, so the session query must use a
+	// half-open [START, END) filter. An inclusive KQL `between` would count a
+	// sign-in on the seam in both slices and double its summed counters.
+	if strings.Contains(builtinSessionQuery, "between") {
+		t.Errorf("session query must not use inclusive `between` across sliced windows")
+	}
+	if !strings.Contains(builtinSessionQuery, "Timestamp >= datetime({{START}})") ||
+		!strings.Contains(builtinSessionQuery, "Timestamp < datetime({{END}})") {
+		t.Errorf("session query should filter Timestamp >= START and < END")
+	}
+}
+
 func TestFillReplacesPlaceholders(t *testing.T) {
 	start := time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)
 	end := time.Date(2025, 12, 15, 0, 0, 0, 0, time.UTC)

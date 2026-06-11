@@ -41,7 +41,9 @@ func newAggregator() *aggregator { return &aggregator{rows: map[sessKey]*sessRow
 
 func (a *aggregator) count() int { return len(a.rows) }
 
-// add merges rows across slices: max(lastSeen), summed counters.
+// add merges rows across slices: counters sum, and the row with the newest
+// LastSeen wins for the point-in-time attributes (trust, device name, UPN) so a
+// later device-name or UPN change is reflected rather than whatever arrived first.
 func (a *aggregator) add(rows []map[string]any) {
 	for _, r := range rows {
 		dev := strings.ToLower(str(r["EntraIdDeviceId"]))
@@ -53,16 +55,18 @@ func (a *aggregator) add(rows []map[string]any) {
 		ls := parseTS(str(r["LastSeen"]))
 		cur, ok := a.rows[k]
 		if !ok {
-			cur = &sessRow{upn: str(r["AccountUpn"]), deviceName: str(r["DeviceName"])}
+			cur = &sessRow{}
 			a.rows[k] = cur
 		}
 		cur.signIns += num(r["SignIns"])
 		cur.unmanaged += num(r["Unmanaged"])
 		cur.nonCompliant += num(r["NonCompliant"])
 		cur.riskHits += num(r["RiskHits"])
-		if ls.After(cur.lastSeen) {
+		if !ok || ls.After(cur.lastSeen) {
 			cur.lastSeen = ls
 			cur.trust = str(r["DeviceTrustType"])
+			cur.deviceName = str(r["DeviceName"])
+			cur.upn = str(r["AccountUpn"])
 		}
 	}
 }

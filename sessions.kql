@@ -1,10 +1,12 @@
 // Session evidence (base tier + exposure). Table: EntraIdSignInEvents (replaced
 // AADSignInEventsBeta on 2025-12-09). Requires Microsoft Entra ID P2.
 // AccountObjectId -> AZUser node id; EntraIdDeviceId -> AZDevice node id.
-// {{START}} / {{END}} are filled per slice by the collector.
+// {{START}} / {{END}} are filled per slice by the collector. The filter is
+// half-open [START, END) on purpose: adjacent slices share a boundary instant,
+// so an inclusive `between` would double-count sign-ins on the seam.
 
 EntraIdSignInEvents
-| where Timestamp between (datetime({{START}}) .. datetime({{END}}))
+| where Timestamp >= datetime({{START}}) and Timestamp < datetime({{END}})
 | where ErrorCode == 0
 | where isnotempty(AccountObjectId) and isnotempty(EntraIdDeviceId)
 | summarize LastSeen = max(Timestamp), SignIns = count(),
