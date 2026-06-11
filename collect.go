@@ -165,10 +165,9 @@ func appendHit(hits []alertHit, h alertHit) []alertHit {
 
 // ---- payload + confidence model ------------------------------------------
 
-func (a *aggregator) payload(devMap map[string]string, tgt *targeting, cfg tierConfig, emitNodes bool, window int, now time.Time) (payload, int, map[string]int) {
+func (a *aggregator) payload(devMap map[string]string, tgt *targeting, cfg tierConfig, window int, now time.Time) (payload, int, map[string]int) {
 	collected := now.Format(time.RFC3339)
 	recentCutoff := now.AddDate(0, 0, -cfg.recentDays)
-	stub := map[string]node{}
 	edges := make([]edge, 0, len(a.rows))
 	byTier := map[string]int{}
 	skipped := 0
@@ -268,20 +267,14 @@ func (a *aggregator) payload(devMap map[string]string, tgt *targeting, cfg tierC
 			End:        ref{Value: k.user, MatchBy: "id"},      // AZUser
 			Properties: props,
 		})
-
-		if emitNodes {
-			stub[deviceObjID] = node{ID: deviceObjID, Kinds: []string{"AZDevice"},
-				Properties: map[string]any{"objectid": deviceObjID, "name": v.deviceName}}
-			stub[k.user] = node{ID: k.user, Kinds: []string{"AZUser"},
-				Properties: map[string]any{"objectid": k.user, "name": v.upn}}
-		}
 	}
 
-	nodes := make([]node, 0, len(stub))
-	for _, n := range stub {
-		nodes = append(nodes, n)
-	}
-	return payload{Metadata: metadata{SourceKind: sourceKind}, Graph: graph{Nodes: nodes, Edges: edges}}, skipped, byTier
+	// Edges only. The endpoints are built-in AZDevice / AZUser nodes that
+	// AzureHound owns; the edge attaches to them by object id (match_by "id").
+	// OpenGraph forbids emitting nodes whose kinds overlap built-in kinds and
+	// forbids a reserved "objectid" property, so we cannot ship stub AZ nodes —
+	// run AzureHound first so the real nodes exist for these edges to land on.
+	return payload{Metadata: metadata{SourceKind: sourceKind}, Graph: graph{Nodes: []node{}, Edges: edges}}, skipped, byTier
 }
 
 // sessionType labels what an attacker controlling the device would gain.

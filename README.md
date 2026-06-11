@@ -96,6 +96,15 @@ per-query limits (30-day max range, 100k rows, 200s execution, ~45 calls/min).
 The collector merges slices (max lastseen, summed counters) and backs off on
 HTTP 429 using Retry-After.
 
+The session query ends in a `summarize`, so its 100k-row cap is a limit on the
+number of *distinct device->user pairs in the slice*, not on the time range. On a
+very busy day a single 1-day slice can still overflow, and slicing finer than a
+day is neither possible nor a fix. Use `--partitions N` to split the device space
+into `N` hash buckets (`hash(EntraIdDeviceId, N)`), each collected as its own
+query; a device lands in exactly one bucket, so partitioning never double-counts.
+Double `N` until no query reports the 100k cap — the collector prints a suggested
+value when it truncates.
+
 To smoke-test the pipeline against one device, pass `--device` with either the
 EntraIdDeviceId or the device name (case-insensitive):
 
@@ -107,8 +116,12 @@ It pushes a `where` filter into the session query so the service only returns
 that device's sign-ins, and the aggregator filters to it as well, so the output
 contains just that device's edge(s).
 
-Run AzureHound first so the real AZDevice / AZUser nodes exist; the stub nodes
-this tool emits merge by object id and don't clobber AzureHound's data. Casing
+The payload is **edges-only**. Each edge attaches to a built-in `AZDevice` /
+`AZUser` node by object id (`match_by: "id"`), so **run AzureHound first** so
+those real nodes exist for the edges to land on. The collector does *not* emit
+stub AZ nodes: OpenGraph rejects nodes whose `kinds` overlap built-in kinds and
+rejects a reserved `objectid` property, so a stub `AZUser`/`AZDevice` node would
+fail ingest (and could never be a real, path-findable AZ node anyway). Casing
 footgun: AzureHound stores Azure object ids uppercase and `match_by: "id"` matches
 on that, so the tool uppercases ids. Verify casing in your tenant if edges fail to
 attach.
