@@ -10,7 +10,7 @@ import (
 func row(m map[string]any) map[string]any { return m }
 
 func TestAggregatorAddMergesSlices(t *testing.T) {
-	a := newAggregator()
+	a := newAggregator("")
 	now := time.Now().UTC()
 	earlier := now.Add(-48 * time.Hour)
 
@@ -53,7 +53,7 @@ func TestAggregatorAddMergesSlices(t *testing.T) {
 }
 
 func TestAggregatorAddLatestSliceWinsAttributes(t *testing.T) {
-	a := newAggregator()
+	a := newAggregator("")
 	now := time.Now().UTC()
 	older := now.Add(-72 * time.Hour)
 
@@ -80,8 +80,37 @@ func TestAggregatorAddLatestSliceWinsAttributes(t *testing.T) {
 	}
 }
 
+func TestAggregatorDeviceFilter(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	rows := []map[string]any{
+		row(map[string]any{"EntraIdDeviceId": "DEV-1", "AccountObjectId": "u1", "DeviceName": "laptop-01", "LastSeen": now, "SignIns": float64(1)}),
+		row(map[string]any{"EntraIdDeviceId": "DEV-2", "AccountObjectId": "u2", "DeviceName": "laptop-02", "LastSeen": now, "SignIns": float64(1)}),
+	}
+
+	// Filter by device id (case-insensitive).
+	a := newAggregator("dev-1")
+	a.add(rows)
+	if a.count() != 1 || a.rows[sessKey{device: "dev-1", user: "U1"}] == nil {
+		t.Errorf("id filter should keep only DEV-1, got %d rows", a.count())
+	}
+
+	// Filter by device name (case-insensitive) keeps the same device.
+	b := newAggregator("LAPTOP-02")
+	b.add(rows)
+	if b.count() != 1 || b.rows[sessKey{device: "dev-2", user: "U2"}] == nil {
+		t.Errorf("name filter should keep only laptop-02, got %d rows", b.count())
+	}
+
+	// No filter keeps everything.
+	c := newAggregator("")
+	c.add(rows)
+	if c.count() != 2 {
+		t.Errorf("empty filter should keep all rows, got %d", c.count())
+	}
+}
+
 func TestAggregatorAddSkipsIncompleteRows(t *testing.T) {
-	a := newAggregator()
+	a := newAggregator("")
 	a.add([]map[string]any{
 		row(map[string]any{"EntraIdDeviceId": "", "AccountObjectId": "u"}),
 		row(map[string]any{"EntraIdDeviceId": "d", "AccountObjectId": ""}),
@@ -92,27 +121,66 @@ func TestAggregatorAddSkipsIncompleteRows(t *testing.T) {
 }
 
 func TestTargetingHitPrecedence(t *testing.T) {
+	now := time.Now().UTC()
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	ts := now.Add(-1 * time.Hour).Format(time.RFC3339) // recent, within window
+
 	tg := newTargeting()
 	tg.add([]map[string]any{
 		// User-scoped alert for host1/user-a.
-		row(map[string]any{"DeviceName": "host1", "AccountObjectId": "user-a", "AlertTitle": "Cookie theft"}),
+		row(map[string]any{"DeviceName": "host1", "AccountObjectId": "user-a", "AlertTitle": "Cookie theft", "Severity": "High", "AlertTimestamp": ts}),
 		// Device-level alert (no user) for host1.
-		row(map[string]any{"DeviceName": "host1", "AccountObjectId": "", "AlertTitle": "Suspicious LSASS access"}),
+		row(map[string]any{"DeviceName": "host1", "AccountObjectId": "", "AlertTitle": "Suspicious LSASS access", "Severity": "Medium", "AlertTimestamp": ts}),
 	})
 
-	// User-scoped match wins for the named user.
-	titles, ok := tg.hit("HOST1", "USER-A")
-	if !ok || len(titles) != 1 || titles[0] != "Cookie theft" {
-		t.Errorf("user-scoped hit: want [Cookie theft], got %v ok=%v", titles, ok)
+	// User-scoped match wins for the named user, carrying its severity.
+	titles, sev, ok := tg.hit("HOST1", "USER-A", cutoff)
+	if !ok || len(titles) != 1 || titles[0] != "Cookie theft" || sev != "High" {
+		t.Errorf("user-scoped hit: want [Cookie theft]/High, got %v/%q ok=%v", titles, sev, ok)
 	}
 	// A different user on the same device still inherits the device-level alert.
-	titles, ok = tg.hit("host1", "someone-else")
+	titles, _, ok = tg.hit("host1", "someone-else", cutoff)
 	if !ok || len(titles) != 1 || titles[0] != "Suspicious LSASS access" {
 		t.Errorf("device-level fallback: want [Suspicious LSASS access], got %v ok=%v", titles, ok)
 	}
 	// Unrelated device: no hit.
-	if _, ok := tg.hit("host2", "user-a"); ok {
+	if _, _, ok := tg.hit("host2", "user-a", cutoff); ok {
 		t.Errorf("unrelated device should not hit")
+	}
+}
+
+func TestTargetingIgnoresStaleAlerts(t *testing.T) {
+	now := time.Now().UTC()
+	cutoff := now.Add(-7 * 24 * time.Hour)
+
+	tg := newTargeting()
+	tg.add([]map[string]any{
+		row(map[string]any{"DeviceName": "host1", "AlertTitle": "Old theft", "Severity": "High",
+			"AlertTimestamp": now.Add(-14 * 24 * time.Hour).Format(time.RFC3339)}), // before cutoff
+	})
+	// A theft alert older than the recency window must not corroborate a session
+	// that is live now.
+	if _, _, ok := tg.hit("host1", "u", cutoff); ok {
+		t.Errorf("alert older than the recency window must not produce a hit")
+	}
+
+	// Add a recent alert for the same device: now it should hit.
+	tg.add([]map[string]any{
+		row(map[string]any{"DeviceName": "host1", "AlertTitle": "Fresh theft", "Severity": "Low",
+			"AlertTimestamp": now.Add(-1 * time.Hour).Format(time.RFC3339)}),
+	})
+	titles, sev, ok := tg.hit("host1", "u", cutoff)
+	if !ok || len(titles) != 1 || titles[0] != "Fresh theft" || sev != "Low" {
+		t.Errorf("recent alert should hit with its own severity, got %v/%q ok=%v", titles, sev, ok)
+	}
+}
+
+func TestTargetedBaseTracksSeverity(t *testing.T) {
+	cases := map[string]int{"High": 95, "Medium": 90, "Low": 85, "Informational": 80, "": 80}
+	for sev, want := range cases {
+		if got := targetedBase(sev); got != want {
+			t.Errorf("targetedBase(%q): want %d, got %d", sev, want, got)
+		}
 	}
 }
 
@@ -120,7 +188,7 @@ func TestTargetingHitPrecedence(t *testing.T) {
 // attributes, run through payload, returning the single edge's properties.
 func buildPayload(t *testing.T, v *sessRow, tgt *targeting, cfg tierConfig, now time.Time) (string, int, map[string]any) {
 	t.Helper()
-	a := newAggregator()
+	a := newAggregator("")
 	k := sessKey{device: "dev-1", user: "USER-A"}
 	a.rows[k] = v
 	devMap := map[string]string{"dev-1": "OBJ-DEV-1"}
@@ -176,9 +244,12 @@ func TestPayloadTierAndConfidence(t *testing.T) {
 		}
 	})
 
-	t.Run("targeted alert maxes the tier", func(t *testing.T) {
+	// alertTS is a recent alert timestamp string, within the recency window.
+	alertTS := recent.Format(time.RFC3339)
+
+	t.Run("targeted high-severity alert maxes the tier", func(t *testing.T) {
 		tgt := newTargeting()
-		tgt.add([]map[string]any{row(map[string]any{"DeviceName": "host1", "AlertTitle": "Token theft"})})
+		tgt.add([]map[string]any{row(map[string]any{"DeviceName": "host1", "AlertTitle": "Token theft", "Severity": "High", "AlertTimestamp": alertTS})})
 		v := &sessRow{lastSeen: recent, signIns: 1, deviceName: "host1", trust: "AzureAd"}
 		tier, conf, props := buildPayload(t, v, tgt, cfg, now)
 		if tier != "targeted" || conf != 95 {
@@ -187,11 +258,39 @@ func TestPayloadTierAndConfidence(t *testing.T) {
 		if _, ok := props["alerts"]; !ok {
 			t.Errorf("alerts property should be set on a targeted edge")
 		}
+		if props["severity"] != "High" {
+			t.Errorf("severity property should be set, got %v", props["severity"])
+		}
+	})
+
+	t.Run("targeted base tracks alert severity", func(t *testing.T) {
+		tgt := newTargeting()
+		tgt.add([]map[string]any{row(map[string]any{"DeviceName": "host1", "AlertTitle": "Heuristic", "Severity": "Low", "AlertTimestamp": alertTS})})
+		v := &sessRow{lastSeen: recent, signIns: 1, deviceName: "host1", trust: "AzureAd"}
+		tier, conf, _ := buildPayload(t, v, tgt, cfg, now)
+		if tier != "targeted" || conf != 85 {
+			t.Errorf("low-severity alert should give targeted/85, got %s/%d", tier, conf)
+		}
+	})
+
+	t.Run("stale alert does not elevate a live session", func(t *testing.T) {
+		tgt := newTargeting()
+		// Alert fired well before the recency window; session is live now.
+		tgt.add([]map[string]any{row(map[string]any{"DeviceName": "host1", "AlertTitle": "Old theft", "Severity": "High",
+			"AlertTimestamp": now.Add(-20 * 24 * time.Hour).Format(time.RFC3339)})})
+		v := &sessRow{lastSeen: recent, signIns: 1, deviceName: "host1", trust: "AzureAd"}
+		tier, conf, props := buildPayload(t, v, tgt, cfg, now)
+		if tier != "likely" || conf != 45 {
+			t.Errorf("stale alert must not elevate; want likely/45, got %s/%d", tier, conf)
+		}
+		if _, ok := props["alerts"]; ok {
+			t.Errorf("no alerts property when the only alert is out of window")
+		}
 	})
 
 	t.Run("confidence caps at 99", func(t *testing.T) {
 		tgt := newTargeting()
-		tgt.add([]map[string]any{row(map[string]any{"DeviceName": "host1", "AlertTitle": "Token theft"})})
+		tgt.add([]map[string]any{row(map[string]any{"DeviceName": "host1", "AlertTitle": "Token theft", "Severity": "High", "AlertTimestamp": alertTS})})
 		// targeted(95) + recurring(5) + multi-exposure(5) = 105, must cap.
 		v := &sessRow{lastSeen: recent, signIns: 10, unmanaged: 1, nonCompliant: 1, riskHits: 1, deviceName: "host1", trust: "AzureAd"}
 		_, conf, _ := buildPayload(t, v, tgt, cfg, now)
@@ -202,7 +301,7 @@ func TestPayloadTierAndConfidence(t *testing.T) {
 
 	t.Run("recency gates elevation to theoretical", func(t *testing.T) {
 		tgt := newTargeting()
-		tgt.add([]map[string]any{row(map[string]any{"DeviceName": "host1", "AlertTitle": "Token theft"})})
+		tgt.add([]map[string]any{row(map[string]any{"DeviceName": "host1", "AlertTitle": "Token theft", "Severity": "High", "AlertTimestamp": alertTS})})
 		// Stale session, but targeted + exposed: must stay theoretical/15.
 		v := &sessRow{lastSeen: stale, signIns: 10, unmanaged: 1, nonCompliant: 1, deviceName: "host1", trust: "AzureAd"}
 		tier, conf, props := buildPayload(t, v, tgt, cfg, now)
@@ -223,7 +322,7 @@ func TestPayloadTierAndConfidence(t *testing.T) {
 }
 
 func TestPayloadSkipsUnmappedDevice(t *testing.T) {
-	a := newAggregator()
+	a := newAggregator("")
 	a.rows[sessKey{device: "ghost", user: "U"}] = &sessRow{lastSeen: time.Now(), signIns: 1}
 	p, skipped, _ := a.payload(map[string]string{}, newTargeting(), tierConfig{recentDays: 7, recurringMin: 5}, true, 14, time.Now().UTC())
 	if skipped != 1 {

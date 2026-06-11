@@ -22,12 +22,35 @@ func TestSessionQueryWindowIsHalfOpen(t *testing.T) {
 func TestFillReplacesPlaceholders(t *testing.T) {
 	start := time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)
 	end := time.Date(2025, 12, 15, 0, 0, 0, 0, time.UTC)
-	q := fill("between (datetime({{START}}) .. datetime({{END}}))", start, end)
-	if strings.Contains(q, "{{START}}") || strings.Contains(q, "{{END}}") {
+	recent := time.Date(2025, 12, 8, 0, 0, 0, 0, time.UTC)
+	q := fill("[{{START}} .. {{END}}] recent>={{RECENT}}", start, end, recent)
+	if strings.Contains(q, "{{START}}") || strings.Contains(q, "{{END}}") || strings.Contains(q, "{{RECENT}}") {
 		t.Fatalf("placeholders not replaced: %q", q)
 	}
-	if !strings.Contains(q, "2025-12-01T00:00:00Z") || !strings.Contains(q, "2025-12-15T00:00:00Z") {
+	if !strings.Contains(q, "2025-12-01T00:00:00Z") || !strings.Contains(q, "2025-12-15T00:00:00Z") || !strings.Contains(q, "2025-12-08T00:00:00Z") {
 		t.Errorf("expected RFC3339 UTC bounds, got %q", q)
+	}
+}
+
+func TestWithDeviceFilter(t *testing.T) {
+	if got := withDeviceFilter(builtinSessionQuery, ""); got != builtinSessionQuery {
+		t.Errorf("empty device should be a no-op")
+	}
+	got := withDeviceFilter(builtinSessionQuery, "laptop-01")
+	if !strings.Contains(got, `EntraIdDeviceId =~ "laptop-01" or DeviceName =~ "laptop-01"`) {
+		t.Errorf("device filter clause missing: %q", got)
+	}
+	// The clause must sit directly after the table reference, before the summarize.
+	tableIdx := strings.Index(got, "EntraIdSignInEvents")
+	clauseIdx := strings.Index(got, "EntraIdDeviceId =~")
+	summarizeIdx := strings.Index(got, "summarize")
+	if !(tableIdx < clauseIdx && clauseIdx < summarizeIdx) {
+		t.Errorf("filter clause is not positioned after the table and before summarize")
+	}
+	// A double quote in the device value is escaped so it can't break out of the
+	// KQL string literal.
+	if !strings.Contains(withDeviceFilter(builtinSessionQuery, `a"b`), `a\"b`) {
+		t.Errorf("double quotes in the device value should be escaped")
 	}
 }
 

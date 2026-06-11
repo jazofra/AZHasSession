@@ -10,14 +10,18 @@ let alerts = AlertInfo
 | where Timestamp between (datetime({{START}}) .. datetime({{END}}))
 | where Category == "CredentialAccess"
     or AttackTechniques has_any ("T1539", "T1528", "T1550", "T1003")
-| project AlertId, AlertTitle = Title, Severity;
+| project AlertId, AlertTitle = Title, Severity, AlertTimestamp = Timestamp;
 let ev = AlertEvidence
 | where Timestamp between (datetime({{START}}) .. datetime({{END}}))
 | join kind=inner alerts on AlertId;
 let devs = ev | where EntityType == "Device" and isnotempty(DeviceName)
-| distinct AlertId, DeviceName, AlertTitle, Severity;
+| distinct AlertId, DeviceName, AlertTitle, Severity, AlertTimestamp;
 let usrs = ev | where EntityType == "User" and isnotempty(AccountObjectId)
 | distinct AlertId, AccountObjectId;
 devs
 | join kind=leftouter usrs on AlertId
-| project DeviceName, AccountObjectId, AlertTitle, Severity
+| project DeviceName, AccountObjectId, AlertTitle, Severity, AlertTimestamp
+
+// AlertTimestamp lets the collector require the alert to fall within the recency
+// window before it elevates a session to the targeted tier, so a stale theft
+// alert does not mark a session that only became live afterward.
