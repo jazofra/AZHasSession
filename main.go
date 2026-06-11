@@ -19,9 +19,10 @@ func main() {
 		recentDays   = flag.Int("recent-days", 7, "A session is treated as plausibly live only if its last sign-in is within this many days")
 		recurringMin = flag.Int("recurring-min", 5, "Sign-in count at/above which a session counts as recurring (raises confidence)")
 		useAlerts    = flag.Bool("alerts", true, "Join MDE credential-theft alerts for the observed-targeting tier")
-		queryPath    = flag.String("query", "", "Optional .kql file overriding the built-in session query ({{START}}/{{END}} placeholders supported)")
+		queryPath    = flag.String("query", "", "Optional .kql file overriding the built-in session query ({{START}}/{{END}}/{{RECENT}} placeholders supported)")
 		out          = flag.String("output", "azhassession.json", "Output OpenGraph JSON path")
 		emitNodes    = flag.Bool("emit-nodes", true, "Emit stub AZUser/AZDevice nodes so edges resolve even if AzureHound has not run")
+		device       = flag.String("device", "", "Restrict collection to a single device by EntraIdDeviceId or DeviceName (case-insensitive) — for testing one device end to end")
 	)
 	flag.Parse()
 
@@ -36,6 +37,7 @@ func main() {
 
 	ctx := context.Background()
 	now := time.Now().UTC()
+	recentCutoff := now.AddDate(0, 0, -*recentDays)
 
 	gc, err := newGraphClient(ctx, *tenant, *appID, *secret)
 	if err != nil {
@@ -50,13 +52,17 @@ func main() {
 		}
 		sessionQuery = string(b)
 	}
+	if *device != "" {
+		sessionQuery = withDeviceFilter(sessionQuery, *device)
+		fmt.Fprintf(os.Stderr, "restricting to device %q\n", *device)
+	}
 
 	// 1. Session evidence, sliced over the window.
 	slices := buildSlices(now, *window, *sliceDays)
 	fmt.Fprintf(os.Stderr, "running %d session slice(s) over a %dd window...\n", len(slices), *window)
-	agg := newAggregator()
+	agg := newAggregator(*device)
 	for i, s := range slices {
-		rows, err := gc.RunHuntingQuery(ctx, fill(sessionQuery, s.start, s.end))
+		rows, err := gc.RunHuntingQuery(ctx, fill(sessionQuery, s.start, s.end, recentCutoff))
 		if err != nil {
 			fatal(fmt.Sprintf("session slice %d", i+1), err)
 		}
@@ -70,7 +76,7 @@ func main() {
 	// 2. Observed-targeting evidence from MDE alerts (single query, low volume).
 	tgt := newTargeting()
 	if *useAlerts {
-		rows, err := gc.RunHuntingQuery(ctx, fill(builtinAlertQuery, now.AddDate(0, 0, -*window), now))
+		rows, err := gc.RunHuntingQuery(ctx, fill(builtinAlertQuery, now.AddDate(0, 0, -*window), now, recentCutoff))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: alert query failed (%v); continuing without targeting tier\n", err)
 		} else {
@@ -106,9 +112,24 @@ func fatal(stage string, err error) {
 	os.Exit(1)
 }
 
-func fill(q string, start, end time.Time) string {
+func fill(q string, start, end, recent time.Time) string {
 	q = strings.ReplaceAll(q, "{{START}}", start.UTC().Format(time.RFC3339))
-	return strings.ReplaceAll(q, "{{END}}", end.UTC().Format(time.RFC3339))
+	q = strings.ReplaceAll(q, "{{END}}", end.UTC().Format(time.RFC3339))
+	return strings.ReplaceAll(q, "{{RECENT}}", recent.UTC().Format(time.RFC3339))
+}
+
+// withDeviceFilter restricts the session query to one device for testing. It
+// inserts a case-insensitive (=~) filter right after the table reference so the
+// service only returns that device's sign-ins. The aggregator also filters by
+// device, so this stays correct even for a custom --query that this insertion
+// doesn't recognize; here it is just a volume optimization.
+func withDeviceFilter(q, device string) string {
+	if device == "" {
+		return q
+	}
+	d := strings.ReplaceAll(device, `"`, `\"`)
+	clause := fmt.Sprintf("\n| where EntraIdDeviceId =~ \"%s\" or DeviceName =~ \"%s\"", d, d)
+	return strings.Replace(q, "EntraIdSignInEvents", "EntraIdSignInEvents"+clause, 1)
 }
 
 // slice is a half-open time window [start, end).
@@ -134,32 +155,45 @@ func buildSlices(now time.Time, windowDays, sliceDays int) []slice {
 // Session evidence. Gate on a present EntraIdDeviceId (device identity exists in
 // Entra, so it is PRT-eligible). Exposure counters come from posture columns in
 // this same table, so the exposed tier costs no extra query or license.
+//
+// The time filter is half-open [START, END): adjacent slices share a boundary
+// instant, and KQL `between` is inclusive on both ends, so `between` would count
+// a sign-in landing exactly on a boundary in both slices and double its counters
+// after the aggregator sums them. Keep this half-open if you override the query.
+//
+// Exposure counters are scoped to {{RECENT}} (now - recent-days), not the whole
+// window, so the exposed tier reflects CURRENT feasibility: a session whose only
+// unmanaged/noncompliant/risky sign-in was days ago but is clean now is not
+// flagged exposed. SignIns/LastSeen stay window-wide (recurring is a persistence
+// signal). {{RECENT}} is filled by the collector alongside {{START}}/{{END}}.
 const builtinSessionQuery = `EntraIdSignInEvents
-| where Timestamp between (datetime({{START}}) .. datetime({{END}}))
+| where Timestamp >= datetime({{START}}) and Timestamp < datetime({{END}})
 | where ErrorCode == 0
 | where isnotempty(AccountObjectId) and isnotempty(EntraIdDeviceId)
 | summarize LastSeen = max(Timestamp), SignIns = count(),
-    Unmanaged = countif(IsManaged == 0),
-    NonCompliant = countif(IsCompliant == 0),
-    RiskHits = countif(RiskState in (4, 5) or RiskLevelAggregated >= 50)
+    Unmanaged = countif(IsManaged == 0 and Timestamp >= datetime({{RECENT}})),
+    NonCompliant = countif(IsCompliant == 0 and Timestamp >= datetime({{RECENT}})),
+    RiskHits = countif((RiskState in (4, 5) or RiskLevelAggregated >= 50) and Timestamp >= datetime({{RECENT}}))
     by AccountObjectId, AccountUpn, EntraIdDeviceId, DeviceName, DeviceTrustType`
 
 // Observed targeting. MDE credential/token/cookie-theft alerts mapped to the
 // device, and to the user when the alert names one. Tactics: T1539 steal web
 // session cookie, T1528 steal app access token, T1550 use alternate auth
-// material, T1003 OS credential dumping.
+// material, T1003 OS credential dumping. AlertTimestamp is carried so the
+// collector can require the alert to fall within the recency window before it
+// elevates a session to the targeted tier.
 const builtinAlertQuery = `let alerts = AlertInfo
 | where Timestamp between (datetime({{START}}) .. datetime({{END}}))
 | where Category == "CredentialAccess"
     or AttackTechniques has_any ("T1539", "T1528", "T1550", "T1003")
-| project AlertId, AlertTitle = Title, Severity;
+| project AlertId, AlertTitle = Title, Severity, AlertTimestamp = Timestamp;
 let ev = AlertEvidence
 | where Timestamp between (datetime({{START}}) .. datetime({{END}}))
 | join kind=inner alerts on AlertId;
 let devs = ev | where EntityType == "Device" and isnotempty(DeviceName)
-| distinct AlertId, DeviceName, AlertTitle, Severity;
+| distinct AlertId, DeviceName, AlertTitle, Severity, AlertTimestamp;
 let usrs = ev | where EntityType == "User" and isnotempty(AccountObjectId)
 | distinct AlertId, AccountObjectId;
 devs
 | join kind=leftouter usrs on AlertId
-| project DeviceName, AccountObjectId, AlertTitle, Severity`
+| project DeviceName, AccountObjectId, AlertTitle, Severity, AlertTimestamp`

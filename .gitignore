@@ -1,0 +1,11 @@
+# Built collector binary (README build name + module name)
+/sessionhound
+/azhassession
+
+# Collector output
+*.json
+!*.example.json
+
+# Go test/coverage artifacts
+*.out
+coverage.*

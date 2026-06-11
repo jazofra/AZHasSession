@@ -48,5 +48,6 @@ func writePayload(path string, p payload) error {
 	defer f.Close()
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false) // keep &, <, > readable in names/UPNs/alert titles
 	return enc.Encode(p)
 }

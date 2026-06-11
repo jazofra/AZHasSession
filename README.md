@@ -27,14 +27,19 @@ already speaks Graph, so this is "add one scope plus one endpoint."
 The edge is not binary. It carries a `tier`, an orderable `confidence` (heuristic
 ordinal, not a probability), and an `evidence` array showing exactly what fired.
 
-| tier          | meaning                                                        | base confidence |
-| ------------- | -------------------------------------------------------------- | --------------- |
-| `targeted`    | recent session + an MDE credential/token/cookie-theft alert    | 95              |
-| `exposed`     | recent session + a feasibility signal (see below)              | 70              |
-| `likely`      | recent session, clean posture, no corroboration                | 45              |
-| `theoretical` | session older than the recency window (probably dead)          | 15              |
+| tier          | meaning                                                        | base confidence    |
+| ------------- | -------------------------------------------------------------- | ------------------ |
+| `targeted`    | recent session + a recent MDE credential/token/cookie alert    | 80-95 by severity  |
+| `exposed`     | recent session + a feasibility signal (see below)              | 70                 |
+| `likely`      | recent session, clean posture, no corroboration                | 45                 |
+| `theoretical` | session older than the recency window (probably dead)          | 15                 |
 
 `+5` for recurring, `+5` for multiple exposure signals (capped at 99).
+
+The `targeted` base tracks the strongest corroborating alert's severity, so a
+confirmed high-severity theft outranks a low-severity heuristic hit: High `95`,
+Medium `90`, Low `85`, Informational/unknown `80`. The chosen severity lands on
+the edge's `severity` property.
 
 **Recency gates everything.** A session whose last sign-in is older than
 `--recent-days` (default 7) stays `theoretical` no matter what else fired, because
@@ -42,20 +47,25 @@ the token/cookie is most likely gone. The evidence tags are still recorded so th
 history stays visible.
 
 **Exposure / feasibility** comes for free from posture columns already in the
-sign-in query, so this tier costs no extra query or license:
+sign-in query, so this tier costs no extra query or license. The counters are
+scoped to the recency window (`--recent-days`), so the tier reflects *current*
+feasibility: a session whose only unmanaged/noncompliant/risky sign-in was days
+ago but is clean now is not flagged exposed.
 
-- `unmanaged` - sign-ins from a non-Intune-managed device (weaker protections)
-- `noncompliant` - sign-ins from a non-compliant device
-- `risky_signin` - Entra ID Protection flagged the sign-in or user as risky
+- `unmanaged` - recent sign-ins from a non-Intune-managed device (weaker protections)
+- `noncompliant` - recent sign-ins from a non-compliant device
+- `risky_signin` - Entra ID Protection flagged the recent sign-in or user as risky
 
 **Observed targeting** comes from MDE's own alerts rather than reinventing theft
 detection: alerts in `Category == "CredentialAccess"` or carrying tactics T1539
 (steal web session cookie), T1528 (steal app access token), T1550 (use alternate
 auth material), or T1003 (OS credential dumping), joined to the device by name and
 to the user when the alert names one. The alert title(s) land in an `alerts`
-property on the edge. If the Defender services aren't deployed the query just
-returns nothing and the collector continues without the tier (`--alerts=false`
-skips it entirely).
+property on the edge. Only alerts that fired **within the recency window**
+corroborate a session: a theft alert from three weeks ago does not mark a session
+that only became live yesterday as `targeted`. If the Defender services aren't
+deployed the query just returns nothing and the collector continues without the
+tier (`--alerts=false` skips it entirely).
 
 ## Prerequisites
 
@@ -85,6 +95,17 @@ On large tenants add `--slice-days 1` to split the lookback and stay under the
 per-query limits (30-day max range, 100k rows, 200s execution, ~45 calls/min).
 The collector merges slices (max lastseen, summed counters) and backs off on
 HTTP 429 using Retry-After.
+
+To smoke-test the pipeline against one device, pass `--device` with either the
+EntraIdDeviceId or the device name (case-insensitive):
+
+```
+./sessionhound --tenant ... --app ... --secret ... --device laptop-01
+```
+
+It pushes a `where` filter into the session query so the service only returns
+that device's sign-ins, and the aggregator filters to it as well, so the output
+contains just that device's edge(s).
 
 Run AzureHound first so the real AZDevice / AZUser nodes exist; the stub nodes
 this tool emits merge by object id and don't clobber AzureHound's data. Casing

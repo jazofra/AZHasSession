@@ -35,13 +35,20 @@ type sessRow struct {
 	deviceName   string
 }
 
-type aggregator struct{ rows map[sessKey]*sessRow }
+type aggregator struct {
+	rows   map[sessKey]*sessRow
+	filter string // optional lower(EntraIdDeviceId) or lower(DeviceName) to restrict to
+}
 
-func newAggregator() *aggregator { return &aggregator{rows: map[sessKey]*sessRow{}} }
+func newAggregator(deviceFilter string) *aggregator {
+	return &aggregator{rows: map[sessKey]*sessRow{}, filter: strings.ToLower(deviceFilter)}
+}
 
 func (a *aggregator) count() int { return len(a.rows) }
 
-// add merges rows across slices: max(lastSeen), summed counters.
+// add merges rows across slices: counters sum, and the row with the newest
+// LastSeen wins for the point-in-time attributes (trust, device name, UPN) so a
+// later device-name or UPN change is reflected rather than whatever arrived first.
 func (a *aggregator) add(rows []map[string]any) {
 	for _, r := range rows {
 		dev := strings.ToLower(str(r["EntraIdDeviceId"]))
@@ -49,33 +56,44 @@ func (a *aggregator) add(rows []map[string]any) {
 		if dev == "" || usr == "" {
 			continue
 		}
+		if a.filter != "" && dev != a.filter && strings.ToLower(str(r["DeviceName"])) != a.filter {
+			continue
+		}
 		k := sessKey{device: dev, user: usr}
 		ls := parseTS(str(r["LastSeen"]))
 		cur, ok := a.rows[k]
 		if !ok {
-			cur = &sessRow{upn: str(r["AccountUpn"]), deviceName: str(r["DeviceName"])}
+			cur = &sessRow{}
 			a.rows[k] = cur
 		}
 		cur.signIns += num(r["SignIns"])
 		cur.unmanaged += num(r["Unmanaged"])
 		cur.nonCompliant += num(r["NonCompliant"])
 		cur.riskHits += num(r["RiskHits"])
-		if ls.After(cur.lastSeen) {
+		if !ok || ls.After(cur.lastSeen) {
 			cur.lastSeen = ls
 			cur.trust = str(r["DeviceTrustType"])
+			cur.deviceName = str(r["DeviceName"])
+			cur.upn = str(r["AccountUpn"])
 		}
 	}
 }
 
 // ---- targeting (observed theft alerts) -----------------------------------
 
+type alertHit struct {
+	title    string
+	severity string
+	ts       time.Time // alert timestamp, used to time-correlate to the session
+}
+
 type targeting struct {
-	devices map[string][]string // lower(deviceName) -> alert titles (device-level)
-	pairs   map[string][]string // lower(deviceName)|upper(objectId) -> titles (user-scoped)
+	devices map[string][]alertHit // lower(deviceName) -> alerts (device-level)
+	pairs   map[string][]alertHit // lower(deviceName)|upper(objectId) -> alerts (user-scoped)
 }
 
 func newTargeting() *targeting {
-	return &targeting{devices: map[string][]string{}, pairs: map[string][]string{}}
+	return &targeting{devices: map[string][]alertHit{}, pairs: map[string][]alertHit{}}
 }
 
 func (t *targeting) add(rows []map[string]any) {
@@ -84,27 +102,65 @@ func (t *targeting) add(rows []map[string]any) {
 		if dn == "" {
 			continue
 		}
-		title := str(r["AlertTitle"])
+		h := alertHit{
+			title:    str(r["AlertTitle"]),
+			severity: str(r["Severity"]),
+			ts:       parseTS(str(r["AlertTimestamp"])),
+		}
 		if usr := strings.ToUpper(str(r["AccountObjectId"])); usr != "" {
-			k := dn + "|" + usr
-			t.pairs[k] = appendUniq(t.pairs[k], title)
+			t.pairs[dn+"|"+usr] = appendHit(t.pairs[dn+"|"+usr], h)
 		} else {
-			t.devices[dn] = appendUniq(t.devices[dn], title)
+			t.devices[dn] = appendHit(t.devices[dn], h)
 		}
 	}
 }
 
-// hit returns matching alert titles. User-scoped match wins; device-level match
-// applies to every session on the device when the alert named no user.
-func (t *targeting) hit(deviceName, user string) ([]string, bool) {
+// hit returns the corroborating alert titles and their highest severity, but only
+// for alerts at/after cutoff. A theft alert older than the recency window does not
+// corroborate a session that is live now, so it must not elevate the tier. A
+// user-scoped match wins; a device-level match (alert named no user) applies to
+// every session on the device.
+func (t *targeting) hit(deviceName, user string, cutoff time.Time) ([]string, string, bool) {
 	dn := strings.ToLower(deviceName)
-	if titles, ok := t.pairs[dn+"|"+strings.ToUpper(user)]; ok {
-		return titles, true
+	if titles, sev, ok := recentHits(t.pairs[dn+"|"+strings.ToUpper(user)], cutoff); ok {
+		return titles, sev, true
 	}
-	if titles, ok := t.devices[dn]; ok {
-		return titles, true
+	return recentHits(t.devices[dn], cutoff)
+}
+
+func recentHits(hits []alertHit, cutoff time.Time) ([]string, string, bool) {
+	var titles []string
+	var maxSev string
+	for _, h := range hits {
+		if h.ts.Before(cutoff) { // older than the recency window (or undated): ignore
+			continue
+		}
+		titles = append(titles, h.title)
+		if severityRank(h.severity) > severityRank(maxSev) {
+			maxSev = h.severity
+		}
 	}
-	return nil, false
+	if len(titles) == 0 {
+		return nil, "", false
+	}
+	return titles, maxSev, true
+}
+
+// appendHit dedupes by title, keeping the most recent occurrence so the timestamp
+// used for correlation is the latest the alert fired.
+func appendHit(hits []alertHit, h alertHit) []alertHit {
+	if h.title == "" {
+		return hits
+	}
+	for i, e := range hits {
+		if e.title == h.title {
+			if h.ts.After(e.ts) {
+				hits[i] = h
+			}
+			return hits
+		}
+	}
+	return append(hits, h)
 }
 
 // ---- payload + confidence model ------------------------------------------
@@ -146,7 +202,8 @@ func (a *aggregator) payload(devMap map[string]string, tgt *targeting, cfg tierC
 		}
 		evidence = append(evidence, exposure...)
 
-		titles, targeted := tgt.hit(v.deviceName, k.user)
+		// Only alerts within the recency window corroborate a live session.
+		titles, severity, targeted := tgt.hit(v.deviceName, k.user, recentCutoff)
 		if targeted {
 			evidence = append(evidence, "mde_alert")
 		}
@@ -167,7 +224,13 @@ func (a *aggregator) payload(devMap map[string]string, tgt *targeting, cfg tierC
 		}
 		byTier[tier]++
 
-		conf := map[string]int{"theoretical": 15, "likely": 45, "exposed": 70, "targeted": 95}[tier]
+		// Targeted base tracks the alert severity (High 95 .. Informational 80) so
+		// a confirmed high-severity theft outranks a low-severity heuristic hit;
+		// the other tiers are fixed.
+		conf := map[string]int{"theoretical": 15, "likely": 45, "exposed": 70}[tier]
+		if tier == "targeted" {
+			conf = targetedBase(severity)
+		}
 		if recurringOK {
 			conf += 5
 		}
@@ -194,6 +257,9 @@ func (a *aggregator) payload(devMap map[string]string, tgt *targeting, cfg tierC
 		if len(titles) > 0 {
 			sort.Strings(titles)
 			props["alerts"] = titles
+			if severity != "" {
+				props["severity"] = severity
+			}
 		}
 
 		edges = append(edges, edge{
@@ -231,6 +297,38 @@ func sessionType(trust string) string {
 		return "PRT (registered)"
 	default:
 		return "session (device-bound)"
+	}
+}
+
+// severityRank orders MDE alert severities so the highest can be picked across a
+// set of corroborating alerts. Unknown/blank ranks lowest.
+func severityRank(s string) int {
+	switch strings.ToLower(s) {
+	case "high":
+		return 4
+	case "medium":
+		return 3
+	case "low":
+		return 2
+	case "informational":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// targetedBase maps the strongest corroborating alert's severity to the base
+// confidence of a targeted edge. All values stay above the exposed tier (70).
+func targetedBase(severity string) int {
+	switch severityRank(severity) {
+	case 4:
+		return 95
+	case 3:
+		return 90
+	case 2:
+		return 85
+	default:
+		return 80
 	}
 }
 
