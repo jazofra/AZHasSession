@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -195,7 +197,7 @@ func buildPayload(t *testing.T, v *sessRow, tgt *targeting, cfg tierConfig, now 
 	if tgt == nil {
 		tgt = newTargeting()
 	}
-	p, skipped, _ := a.payload(devMap, tgt, cfg, true, 14, now)
+	p, skipped, _ := a.payload(devMap, tgt, cfg, 14, now)
 	if skipped != 0 {
 		t.Fatalf("unexpected skip")
 	}
@@ -321,10 +323,61 @@ func TestPayloadTierAndConfidence(t *testing.T) {
 	})
 }
 
+// The OpenGraph payload must be edges-only: emitting nodes whose kinds overlap
+// built-in kinds (AZUser/AZDevice) or that carry a reserved "objectid" property
+// fails BloodHound ingest. The edge attaches to AzureHound's real nodes by id.
+func TestPayloadIsEdgesOnlyAndValid(t *testing.T) {
+	now := time.Now().UTC()
+	a := newAggregator("")
+	a.rows[sessKey{device: "dev-1", user: "USER-A"}] = &sessRow{
+		lastSeen: now.Add(-1 * time.Hour), signIns: 1, trust: "AzureAd",
+		deviceName: "host1", upn: "a@x",
+	}
+	devMap := map[string]string{"dev-1": "OBJ-DEV-1"}
+	p, _, _ := a.payload(devMap, newTargeting(), tierConfig{recentDays: 7, recurringMin: 5}, 14, now)
+
+	if len(p.Graph.Nodes) != 0 {
+		t.Errorf("payload must not emit stub nodes (OpenGraph rejects built-in kinds / reserved objectid), got %d", len(p.Graph.Nodes))
+	}
+	if len(p.Graph.Edges) != 1 {
+		t.Fatalf("expected 1 edge, got %d", len(p.Graph.Edges))
+	}
+	e := p.Graph.Edges[0]
+	if e.Start.Value != "OBJ-DEV-1" || e.Start.MatchBy != "id" {
+		t.Errorf("edge start should reference the device object id by id, got %+v", e.Start)
+	}
+	if e.End.Value != "USER-A" || e.End.MatchBy != "id" {
+		t.Errorf("edge end should reference the user object id by id, got %+v", e.End)
+	}
+	if _, ok := e.Properties["objectid"]; ok {
+		t.Errorf("reserved 'objectid' must never appear in properties")
+	}
+
+	// On-disk contract: metadata is top-level, graph carries nodes+edges arrays
+	// (nodes serializes as [] not null), and nothing reintroduces objectid.
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("payload should marshal: %v", err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(b, &top); err != nil {
+		t.Fatalf("payload should be valid JSON: %v", err)
+	}
+	if _, ok := top["metadata"]; !ok {
+		t.Errorf("metadata must be a top-level key")
+	}
+	if !strings.Contains(string(b), `"nodes":[]`) {
+		t.Errorf("graph.nodes must serialize as an empty array, got %s", b)
+	}
+	if strings.Contains(string(b), `"objectid"`) {
+		t.Errorf("serialized payload must not contain a reserved objectid property")
+	}
+}
+
 func TestPayloadSkipsUnmappedDevice(t *testing.T) {
 	a := newAggregator("")
 	a.rows[sessKey{device: "ghost", user: "U"}] = &sessRow{lastSeen: time.Now(), signIns: 1}
-	p, skipped, _ := a.payload(map[string]string{}, newTargeting(), tierConfig{recentDays: 7, recurringMin: 5}, true, 14, time.Now().UTC())
+	p, skipped, _ := a.payload(map[string]string{}, newTargeting(), tierConfig{recentDays: 7, recurringMin: 5}, 14, time.Now().UTC())
 	if skipped != 1 {
 		t.Errorf("want 1 skipped, got %d", skipped)
 	}

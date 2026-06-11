@@ -16,12 +16,12 @@ func main() {
 		secret       = flag.String("secret", "", "Client secret")
 		window       = flag.Int("window", 14, "Lookback window in days (max 30, the advanced hunting retention)")
 		sliceDays    = flag.Int("slice-days", 0, "Split the window into slices of this many days (0 = single query) to stay under the 100k-row / 200s-per-query limits")
+		partitions   = flag.Int("partitions", 1, "Split each slice into this many device-hash partitions (run as separate queries) when a single day still exceeds the 100k-row cap; the summarize cardinality, not the time range, is what overflows")
 		recentDays   = flag.Int("recent-days", 7, "A session is treated as plausibly live only if its last sign-in is within this many days")
 		recurringMin = flag.Int("recurring-min", 5, "Sign-in count at/above which a session counts as recurring (raises confidence)")
 		useAlerts    = flag.Bool("alerts", true, "Join MDE credential-theft alerts for the observed-targeting tier")
 		queryPath    = flag.String("query", "", "Optional .kql file overriding the built-in session query ({{START}}/{{END}}/{{RECENT}} placeholders supported)")
 		out          = flag.String("output", "azhassession.json", "Output OpenGraph JSON path")
-		emitNodes    = flag.Bool("emit-nodes", true, "Emit stub AZUser/AZDevice nodes so edges resolve even if AzureHound has not run")
 		device       = flag.String("device", "", "Restrict collection to a single device by EntraIdDeviceId or DeviceName (case-insensitive) — for testing one device end to end")
 	)
 	flag.Parse()
@@ -33,6 +33,9 @@ func main() {
 	if *window > 30 {
 		fmt.Fprintln(os.Stderr, "window capped at 30 days (advanced hunting retention)")
 		*window = 30
+	}
+	if *partitions < 1 {
+		*partitions = 1
 	}
 
 	ctx := context.Background()
@@ -57,21 +60,37 @@ func main() {
 		fmt.Fprintf(os.Stderr, "restricting to device %q\n", *device)
 	}
 
-	// 1. Session evidence, sliced over the window.
+	// 1. Session evidence, sliced over the window and (optionally) partitioned by
+	// device hash. Each (slice x partition) is one runHuntingQuery; the aggregator
+	// merges them. A device lands in exactly one partition, so partitioning never
+	// double-counts (unlike a time seam, which is why slices stay half-open).
 	slices := buildSlices(now, *window, *sliceDays)
-	fmt.Fprintf(os.Stderr, "running %d session slice(s) over a %dd window...\n", len(slices), *window)
+	fmt.Fprintf(os.Stderr, "running %d session slice(s) x %d partition(s) over a %dd window...\n", len(slices), *partitions, *window)
 	agg := newAggregator(*device)
+	capped := false
 	for i, s := range slices {
-		rows, err := gc.RunHuntingQuery(ctx, fill(sessionQuery, s.start, s.end, recentCutoff))
-		if err != nil {
-			fatal(fmt.Sprintf("session slice %d", i+1), err)
+		for p := 0; p < *partitions; p++ {
+			q := withPartition(fill(sessionQuery, s.start, s.end, recentCutoff), p, *partitions)
+			rows, err := gc.RunHuntingQuery(ctx, q)
+			if err != nil {
+				fatal(fmt.Sprintf("session slice %d partition %d", i+1, p), err)
+			}
+			if len(rows) >= 100000 {
+				capped = true
+				fmt.Fprintf(os.Stderr, "warning: slice %d partition %d hit the 100k row cap\n", i+1, p)
+			}
+			agg.add(rows)
 		}
-		if len(rows) >= 100000 {
-			fmt.Fprintf(os.Stderr, "warning: slice %d hit the 100k row cap, results may be truncated. Lower --slice-days.\n", i+1)
-		}
-		agg.add(rows)
 	}
 	fmt.Fprintf(os.Stderr, "aggregated %d distinct device->user sessions\n", agg.count())
+	if capped {
+		// The summarize emits one row per distinct device->user pair, so the cap is
+		// a cardinality limit, not a time-range one: shortening --slice-days below a
+		// day is impossible and would not help. Split the device space instead.
+		fmt.Fprintf(os.Stderr,
+			"results were truncated: re-run with more --partitions (e.g. --partitions %d) to keep each query under 100k rows\n",
+			*partitions*2)
+	}
 
 	// 2. Observed-targeting evidence from MDE alerts (single query, low volume).
 	tgt := newTargeting()
@@ -94,7 +113,7 @@ func main() {
 	fmt.Fprintf(os.Stderr, "mapped %d devices\n", len(devMap))
 
 	cfg := tierConfig{recentDays: *recentDays, recurringMin: int64(*recurringMin)}
-	p, skipped, byTier := agg.payload(devMap, tgt, cfg, *emitNodes, *window, now)
+	p, skipped, byTier := agg.payload(devMap, tgt, cfg, *window, now)
 	if skipped > 0 {
 		fmt.Fprintf(os.Stderr, "skipped %d sessions with no matching Entra device object\n", skipped)
 	}
@@ -129,6 +148,21 @@ func withDeviceFilter(q, device string) string {
 	}
 	d := strings.ReplaceAll(device, `"`, `\"`)
 	clause := fmt.Sprintf("\n| where EntraIdDeviceId =~ \"%s\" or DeviceName =~ \"%s\"", d, d)
+	return strings.Replace(q, "EntraIdSignInEvents", "EntraIdSignInEvents"+clause, 1)
+}
+
+// withPartition restricts a slice query to one device-hash bucket so a single
+// high-cardinality day can be collected as n smaller queries that each stay
+// under the 100k-row cap. KQL hash(col, n) returns a value in [0, n), so the n
+// buckets are disjoint and cover every device exactly once; the aggregator then
+// merges the partitions back together. Like withDeviceFilter, the clause is
+// inserted right after the table reference, so a custom --query that renames the
+// table won't be partitioned.
+func withPartition(q string, p, n int) string {
+	if n <= 1 {
+		return q
+	}
+	clause := fmt.Sprintf("\n| where hash(EntraIdDeviceId, %d) == %d", n, p)
 	return strings.Replace(q, "EntraIdSignInEvents", "EntraIdSignInEvents"+clause, 1)
 }
 

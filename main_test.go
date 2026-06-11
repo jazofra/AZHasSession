@@ -54,6 +54,25 @@ func TestWithDeviceFilter(t *testing.T) {
 	}
 }
 
+func TestWithPartition(t *testing.T) {
+	// n <= 1 is a no-op: a single partition collects the whole device space.
+	if got := withPartition(builtinSessionQuery, 0, 1); got != builtinSessionQuery {
+		t.Errorf("partitions=1 should be a no-op")
+	}
+	got := withPartition(builtinSessionQuery, 2, 4)
+	if !strings.Contains(got, "hash(EntraIdDeviceId, 4) == 2") {
+		t.Errorf("partition clause missing: %q", got)
+	}
+	// The clause must sit after the table and before the summarize so it filters
+	// rows the same way the device filter does.
+	tableIdx := strings.Index(got, "EntraIdSignInEvents")
+	clauseIdx := strings.Index(got, "hash(EntraIdDeviceId")
+	summarizeIdx := strings.Index(got, "summarize")
+	if !(tableIdx < clauseIdx && clauseIdx < summarizeIdx) {
+		t.Errorf("partition clause is not positioned after the table and before summarize")
+	}
+}
+
 func TestBuildSlicesSingleWindow(t *testing.T) {
 	now := time.Date(2025, 12, 15, 0, 0, 0, 0, time.UTC)
 	for _, sliceDays := range []int{0, 14, 30} {
