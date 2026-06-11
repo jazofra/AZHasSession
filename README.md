@@ -1,0 +1,165 @@
+# SessionHound (working name)
+
+A BloodHound OpenGraph collector that produces the `AZHasSession` edge:
+`AZDevice -[AZHasSession]-> AZUser`, the Entra-world equivalent of SharpHound's
+`HasSession`. It surfaces the "harvestable token/cookie on a device leads to user
+impersonation leads to Azure resource" path that Microsoft Security Exposure
+Management shows today but AzureHound cannot, because AzureHound only collects the
+configuration graph and never touches runtime state.
+
+Once the edge lands, every existing AZ edge off the user node (AZHasRole,
+AZMemberOf, AZUserAccessAdministrator, managed identity, etc.) carries the path to
+the resource. The collector's only job is producing that one edge, with a
+confidence that reflects how real the session actually is.
+
+## Data source
+
+Microsoft Defender XDR advanced hunting, via the Microsoft Graph
+`POST /security/runHuntingQuery` endpoint. Chosen for upstreaming: AzureHound
+already speaks Graph, so this is "add one scope plus one endpoint."
+
+- `EntraIdSignInEvents` (replaced `AADSignInEventsBeta` on 2025-12-09; the device
+  column was renamed `AadDeviceId` -> `EntraIdDeviceId`).
+- `AlertInfo` + `AlertEvidence` for the targeting tier (same hunting scope).
+
+## Confidence model
+
+The edge is not binary. It carries a `tier`, an orderable `confidence` (heuristic
+ordinal, not a probability), and an `evidence` array showing exactly what fired.
+
+| tier          | meaning                                                        | base confidence |
+| ------------- | -------------------------------------------------------------- | --------------- |
+| `targeted`    | recent session + an MDE credential/token/cookie-theft alert    | 95              |
+| `exposed`     | recent session + a feasibility signal (see below)              | 70              |
+| `likely`      | recent session, clean posture, no corroboration                | 45              |
+| `theoretical` | session older than the recency window (probably dead)          | 15              |
+
+`+5` for recurring, `+5` for multiple exposure signals (capped at 99).
+
+**Recency gates everything.** A session whose last sign-in is older than
+`--recent-days` (default 7) stays `theoretical` no matter what else fired, because
+the token/cookie is most likely gone. The evidence tags are still recorded so the
+history stays visible.
+
+**Exposure / feasibility** comes for free from posture columns already in the
+sign-in query, so this tier costs no extra query or license:
+
+- `unmanaged` - sign-ins from a non-Intune-managed device (weaker protections)
+- `noncompliant` - sign-ins from a non-compliant device
+- `risky_signin` - Entra ID Protection flagged the sign-in or user as risky
+
+**Observed targeting** comes from MDE's own alerts rather than reinventing theft
+detection: alerts in `Category == "CredentialAccess"` or carrying tactics T1539
+(steal web session cookie), T1528 (steal app access token), T1550 (use alternate
+auth material), or T1003 (OS credential dumping), joined to the device by name and
+to the user when the alert names one. The alert title(s) land in an `alerts`
+property on the edge. If the Defender services aren't deployed the query just
+returns nothing and the collector continues without the tier (`--alerts=false`
+skips it entirely).
+
+## Prerequisites
+
+- App registration, **application** permissions, admin-consented:
+  - `ThreatHunting.Read.All` (covers the sign-in and alert queries)
+  - `Device.Read.All` or `Directory.Read.All` (deviceId -> object id map)
+- **Microsoft Entra ID P2** plus Defender XDR. P2 is the gate for
+  `EntraIdSignInEvents`, which is why this collector is opt-in, not a default
+  AzureHound step.
+
+## Build and run
+
+```
+go mod tidy
+go build -o sessionhound .
+./sessionhound \
+  --tenant <tenant-guid> \
+  --app <client-id> \
+  --secret <client-secret> \
+  --window 14 \
+  --recent-days 7 \
+  --recurring-min 5 \
+  --output azhassession.json
+```
+
+On large tenants add `--slice-days 1` to split the lookback and stay under the
+per-query limits (30-day max range, 100k rows, 200s execution, ~45 calls/min).
+The collector merges slices (max lastseen, summed counters) and backs off on
+HTTP 429 using Retry-After.
+
+Run AzureHound first so the real AZDevice / AZUser nodes exist; the stub nodes
+this tool emits merge by object id and don't clobber AzureHound's data. Casing
+footgun: AzureHound stores Azure object ids uppercase and `match_by: "id"` matches
+on that, so the tool uppercases ids. Verify casing in your tenant if edges fail to
+attach.
+
+## Querying it (Cypher-only for now)
+
+Generic OpenGraph edges are available via Cypher search only; they are not used by
+the pathfinding UI until `AZHasSession` is promoted to a native AZ kind. Rank
+attack paths by the confidence the collector computed:
+
+```cypher
+// Highest-confidence routes from a stealable session to an Azure role
+MATCH (d:AZDevice)-[s:AZHasSession]->(u:AZUser)-[:AZHasRole]->(role)
+WHERE s.tier IN ['targeted', 'exposed']
+RETURN d.name, u.name, role.name, s.tier, s.confidence, s.evidence, s.alerts
+ORDER BY s.confidence DESC
+```
+
+## Freshness
+
+Every edge carries `lastseen`, `collected`, and `windowdays`, and
+`metadata.source_kind` is set so BloodHound tracks this as a distinct source and
+re-ingest replaces it. Prefer scheduled re-imports. CE prune fallback:
+
+```cypher
+MATCH (:AZDevice)-[r:AZHasSession]->(:AZUser)
+WHERE datetime(r.collected) < datetime() - duration({days: 14})
+DELETE r
+```
+
+## Limitations
+
+- A successful sign-in proves the user authenticated from the device in the
+  window, not that a live token still sits there. Recency + recurring is a strong
+  proxy for joined/hybrid PRT devices, not a guarantee.
+- Shared / kiosk / VDI hosts fan out to many users. Filter on privileged users in
+  Cypher rather than trusting raw fan-out.
+- Targeting correlates alerts to sessions by `DeviceName`. If your Entra and MDE
+  device names diverge (FQDN vs hostname), some targeted edges will fall back to
+  device-level or be missed. A DeviceInfo-based DeviceId bridge is the more robust
+  upgrade if you hit this.
+
+---
+
+## Proposing this to AzureHound
+
+Two tracks, because collection and schema live in different repos.
+
+1. **AzureHound (collection).** A new opt-in mode (e.g. `--collect sessions`).
+   Reuse the existing Graph client and device enumeration; add only the
+   `ThreatHunting.Read.All` scope and the `runHuntingQuery` calls. Fail gracefully
+   when the scope or tables are absent so non-Defender / non-P2 tenants are
+   unaffected.
+
+2. **BloodHound (schema).** `AZHasSession` ships first as an OpenGraph custom
+   kind. Propose promoting it to a native AZ edge so it gets an icon, traversal,
+   and inclusion in curated Azure attack paths. That is the change that moves it
+   out of Cypher-only and into pathfinding; it is a SpecterOps-side decision.
+
+### Lead the design discussion with these, honestly
+
+- **New data source.** AzureHound has only ever read Graph + ARM directory config;
+  this adds Defender advanced hunting. Frame it as additive and opt-in.
+- **First time AzureHound models time-windowed runtime state.** Every prior edge is
+  timeless; this one decays and carries a confidence. The project needs freshness
+  semantics (lastseen + re-ingest/prune). Raise this first.
+- **Licensing gate.** Requires Defender XDR + Entra ID P2.
+
+### Process
+
+Open a Discussion/issue on the AzureHound repo with the design before any PR. Ship
+the standalone collector publicly first to prove value, then bring a demo graph
+showing a targeted Device -> User -> Azure resource path that Defender flags but
+stock AzureHound misses. The defensive framing helps too: the edge tells blue
+teams which privileged users leave harvestable sessions on which devices, ranked.

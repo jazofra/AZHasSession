@@ -1,0 +1,23 @@
+// Observed-targeting evidence (targeted tier). MDE credential / token / cookie
+// theft alerts mapped to the device, and to the user when the alert names one.
+// Run once over the full window; alert volume is low. {{START}}/{{END}} filled
+// by the collector. Requires the relevant Defender services to be deployed.
+//
+// Tactics: T1539 steal web session cookie, T1528 steal app access token,
+// T1550 use alternate auth material, T1003 OS credential dumping.
+
+let alerts = AlertInfo
+| where Timestamp between (datetime({{START}}) .. datetime({{END}}))
+| where Category == "CredentialAccess"
+    or AttackTechniques has_any ("T1539", "T1528", "T1550", "T1003")
+| project AlertId, AlertTitle = Title, Severity;
+let ev = AlertEvidence
+| where Timestamp between (datetime({{START}}) .. datetime({{END}}))
+| join kind=inner alerts on AlertId;
+let devs = ev | where EntityType == "Device" and isnotempty(DeviceName)
+| distinct AlertId, DeviceName, AlertTitle, Severity;
+let usrs = ev | where EntityType == "User" and isnotempty(AccountObjectId)
+| distinct AlertId, AccountObjectId;
+devs
+| join kind=leftouter usrs on AlertId
+| project DeviceName, AccountObjectId, AlertTitle, Severity
