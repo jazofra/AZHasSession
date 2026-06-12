@@ -180,20 +180,3 @@ Two tracks, because collection and schema live in different repos.
    kind. Propose promoting it to a native AZ edge so it gets an icon, traversal,
    and inclusion in curated Azure attack paths. That is the change that moves it
    out of Cypher-only and into pathfinding; it is a SpecterOps-side decision.
-
-### Lead the design discussion with these, honestly
-
-- **New data source.** AzureHound has only ever read Graph + ARM directory config;
-  this adds Defender advanced hunting. Frame it as additive and opt-in.
-- **First time AzureHound models time-windowed runtime state.** Every prior edge is
-  timeless; this one decays and carries a confidence. The project needs freshness
-  semantics (lastseen + re-ingest/prune). Raise this first.
-- **Licensing gate.** Requires Defender XDR + Entra ID P2.
-
-### Process
-
-Open a Discussion/issue on the AzureHound repo with the design before any PR. Ship
-the standalone collector publicly first to prove value, then bring a demo graph
-showing a targeted Device -> User -> Azure resource path that Defender flags but
-stock AzureHound misses. The defensive framing helps too: the edge tells blue
-teams which privileged users leave harvestable sessions on which devices, ranked.
