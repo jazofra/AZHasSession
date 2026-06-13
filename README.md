@@ -91,6 +91,23 @@ go build -o sessionhound .
   --output azhassession.json
 ```
 
+### Flags
+
+| flag             | default            | meaning                                                                                  |
+| ---------------- | ------------------ | ---------------------------------------------------------------------------------------- |
+| `--tenant`       | *(required)*       | Entra tenant ID                                                                          |
+| `--app`          | *(required)*       | App (client) ID with `ThreatHunting.Read.All` + `Device.Read.All` (application perms)    |
+| `--secret`       | *(required)*       | Client secret                                                                            |
+| `--window`       | `14`               | Lookback window in days (max 30, the advanced hunting retention)                         |
+| `--slice-days`   | `0`                | Split the window into slices of this many days (`0` = single query) to stay under limits |
+| `--partitions`   | `1`                | Split each slice into this many device-hash partitions when a single day still exceeds the 100k-row cap (see below) |
+| `--recent-days`  | `7`                | A session is plausibly live only if its last sign-in is within this many days            |
+| `--recurring-min`| `5`                | Sign-in count at/above which a session counts as recurring (raises confidence)           |
+| `--alerts`       | `true`             | Join MDE credential-theft alerts for the observed-targeting tier (`--alerts=false` skips)|
+| `--query`        | *(built-in)*       | Optional `.kql` file overriding the built-in session query (`{{START}}`/`{{END}}`/`{{RECENT}}` placeholders) |
+| `--device`       | *(all devices)*    | Restrict collection to a single device by EntraIdDeviceId or DeviceName (case-insensitive) |
+| `--output`       | `azhassession.json`| Output OpenGraph JSON path                                                               |
+
 On large tenants add `--slice-days 1` to split the lookback and stay under the
 per-query limits (30-day max range, 100k rows, 200s execution, ~45 calls/min).
 The collector merges slices (max lastseen, summed counters) and backs off on
